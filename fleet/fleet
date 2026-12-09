@@ -29,6 +29,13 @@ fleet - the Assorted mods as one thing
         --batch <n>      release n mods at a time instead of everything at once
         --every <min>    minutes between batches (default 60)
         --remote         hand the batches to the Release train workflow instead of waiting here
+  fleet publish <target...> [flags] upload from this computer with publishMods, a few mods at a
+                                    time. Targets are repos, mod ids or all; each repo's bundle
+                                    goes in its first batch, and mods already on Modrinth are skipped
+        --batch <n|n-m>  mods per batch (default 5-7, random each batch)
+        --every <min|min-max>  minutes between batches (default 60-75)
+        --start <min|min-max>  minutes to wait before the first batch (default 60)
+        --dry-run        dry run every batch now, without waiting or uploading
   fleet mixins [<repo>...]          check every mixin against the decompiled sources a build left
                                     behind, including that a hooked call is still in its method.
                                     Needs Python and a build of each repo first
@@ -338,6 +345,190 @@ cmd_dispatch() {
     done
 }
 
+# A number, or a range like 5-7 picked from at random each time.
+pick() {
+    local low="${1%-*}" high="${1#*-}"
+    echo $((low + RANDOM % (high - low + 1)))
+}
+
+is_range() {
+    [[ "$1" =~ ^[0-9]+(-[0-9]+)?$ ]] && [ "${1%-*}" -le "${1#*-}" ]
+}
+
+# Sleeps for $1 seconds, printing every five minutes so a long wait never looks stuck.
+wait_for() {
+    local left="$1" what="$2" at nap
+    at="$(date -d "+$left seconds" +%H:%M)"
+    while [ "$left" -gt 0 ]; do
+        echo "    $(date +%H:%M) waiting, $what at $at ($(((left + 59) / 60)) min left)"
+        nap=$((left < 300 ? left : 300))
+        sleep "$nap"
+        left=$((left - nap))
+    done
+}
+
+# Keeps Windows from sleeping until this script exits; the helper also quits by itself if it is orphaned.
+keep_awake() {
+    local winpid
+    command -v powershell.exe >/dev/null 2>&1 && winpid="$(cat "/proc/$$/winpid" 2>/dev/null)" || return 0
+    powershell.exe -NoProfile -Command "
+        Add-Type -Name Power -Namespace Fleet -MemberDefinition '[DllImport(\"kernel32.dll\")] public static extern uint SetThreadExecutionState(uint flags);'
+        [Fleet.Power]::SetThreadExecutionState(2147483649) | Out-Null
+        while (Get-Process -Id $winpid -ErrorAction SilentlyContinue) { Start-Sleep 30 }
+    " >/dev/null 2>&1 &
+    trap "kill $! 2>/dev/null" EXIT
+}
+
+# The folder holding a mod's publishMods results: mods/<dir>/build, or the root build of a one-mod repo.
+publish_results() {
+    if [ "$2" = "." ]; then echo "$(mod_dir "$1")/build/publishMods"; else echo "$(mod_dir "$1")/mods/$2/build/publishMods"; fi
+}
+
+# True when the mod's Modrinth project already has a version for its current version number.
+already_published() {
+    local file id version
+    file="$(mod_properties "$1" "$2")"
+    id="$(prop "$file" modrinth_id)"
+    version="$(prop "$file" version)"
+    [ -n "$id" ] || return 1
+    curl -fsS -H "Authorization: ${MODRINTH_TOKEN:-}" "https://api.modrinth.com/v2/project/$id/version" 2>/dev/null \
+        | grep -q "\"version_number\":\"$version+"
+}
+
+# Uploads from this computer with publishMods, a few mods at a time at random intervals, so a big
+# release never lands on CurseForge as one burst. Each repo in a batch gets a clean dry run first.
+cmd_publish() {
+    local targets=() batch=5-7 every=60-75 start=60 dry_only=false
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --batch) batch="$2"; shift ;;
+            --every) every="$2"; shift ;;
+            --start) start="$2"; shift ;;
+            --dry-run) dry_only=true ;;
+            -*) die "publish: unknown flag $1" ;;
+            *) targets+=( "$1" ) ;;
+        esac
+        shift
+    done
+    [ ${#targets[@]} -gt 0 ] || die "publish needs repos, mod ids or 'all'"
+    is_range "$batch" && [ "${batch%-*}" -gt 0 ] || die "--batch must be a number or a range like 5-7"
+    is_range "$every" || die "--every must be minutes or a range like 60-75"
+    is_range "$start" || die "--start must be minutes or a range like 60-75"
+    if [ "$dry_only" = false ]; then
+        [ -n "${MODRINTH_TOKEN:-}" ] && [ -n "${CURSEFORGE_TOKEN:-}" ] || die "MODRINTH_TOKEN and CURSEFORGE_TOKEN must be set"
+    fi
+
+    # repo<TAB>dir in the order given, each repo's bundle first so it goes out in that repo's first batch.
+    local all list="" target picked
+    echo "$(date +%H:%M) fleet publish ${targets[*]}"
+    echo "Reading the mods..."
+    all="$(mods)"
+    for target in "${targets[@]}"; do
+        picked="$(awk -F'\t' -v t="$target" '{ n = $1; sub(/.*\//, "", n) } t == "all" || n == t || $3 == t { print $1 "\t" $2 }' <<<"$all")"
+        [ -n "$picked" ] || die "publish: $target is not a repo in repos.yaml or a mod id in a checkout"
+        list+="$picked"$'\n'
+    done
+    list="$(awk '!seen[$0]++' <<<"$list")"
+    local entries=() repo mod seen=" "
+    while IFS=$'\t' read -r repo mod; do
+        [ -n "$repo" ] || continue
+        [ "$mod" != "-" ] || die "${repo##*/} is not checked out (fleet clone)"
+        case "$seen" in *" ${repo##*/} "*) continue ;; esac
+        seen+="${repo##*/} "
+        local bundles=() parts=() line
+        while IFS=$'\t' read -r line mod; do
+            [ "$line" = "$repo" ] || continue
+            if [ -n "$(prop "$(mod_properties "$repo" "$mod")" bundled_mods)" ]; then bundles+=( "$repo"$'\t'"$mod" ); else parts+=( "$repo"$'\t'"$mod" ); fi
+        done <<<"$list"
+        entries+=( "${bundles[@]}" "${parts[@]}" )
+    done <<<"$list"
+
+    # Uploads come from the checkouts as they are, so each has to match what is on GitHub.
+    local dir checked=" "
+    echo "Checking the repos are committed and pushed..."
+    for line in "${entries[@]}"; do
+        repo="${line%%$'\t'*}"
+        case "$checked" in *" $repo "*) continue ;; esac
+        checked+="$repo "
+        dir="$(mod_dir "$repo")"
+        [ -z "$(git -C "$dir" status --porcelain)" ] || die "${repo##*/} has uncommitted changes"
+        [ -z "$(git -C "$dir" rev-list '@{u}..' 2>/dev/null)" ] || die "${repo##*/} has commits that are not pushed"
+    done
+
+    # Mods already on Modrinth at their current version are left out, so a stopped run can be started again.
+    local queue=()
+    [ "$dry_only" = true ] || echo "Checking which of the ${#entries[@]} mods are already on Modrinth..."
+    for line in "${entries[@]}"; do
+        if [ "$dry_only" = false ] && already_published "${line%%$'\t'*}" "${line#*$'\t'}"; then
+            echo "skipping $(prop "$(mod_properties "${line%%$'\t'*}" "${line#*$'\t'}")" mod_id), already on Modrinth"
+        else
+            queue+=( "$line" )
+        fi
+    done
+    [ ${#queue[@]} -gt 0 ] || { echo "Nothing left to publish."; return; }
+
+    local logs
+    logs="$build_root/build/fleet-publish/$(date +%Y%m%d-%H%M)"
+    mkdir -p "$logs"
+    echo "${#queue[@]} mods, $batch at a time, $every minutes apart. Logs in $logs"
+    if [ "$dry_only" = true ]; then echo "Dry run only: nothing is uploaded and nothing waits."; else keep_awake; fi
+    printf '  %s\n' "${queue[@]//$'\t'/ }"
+
+    local first=true count round=0
+    while [ ${#queue[@]} -gt 0 ]; do
+        if [ "$dry_only" = false ]; then
+            if [ "$first" = true ]; then wait_for $(($(pick "$start") * 60 + RANDOM % 60)) "first batch"
+            else wait_for $(($(pick "$every") * 60 + RANDOM % 60)) "next batch"; fi
+            # Building over the jars of a running game breaks it, so wait for it to close.
+            while tasklist 2>/dev/null | grep -qi '^javaw\.exe'; do
+                echo "    $(date +%H:%M) Minecraft is open, checking again in 5 minutes"
+                sleep 300
+            done
+        fi
+        first=false
+        round=$((round + 1))
+        count="$(pick "$batch")"
+        local now=( "${queue[@]:0:count}" )
+        queue=( "${queue[@]:count}" )
+        echo "--- $(date +%H:%M) publishing ${#now[@]}, ${#queue[@]} left after this"
+
+        # One Gradle run per repo in the batch, in queue order.
+        local done_repos=" "
+        for line in "${now[@]}"; do
+            repo="${line%%$'\t'*}"
+            case "$done_repos" in *" $repo "*) continue ;; esac
+            done_repos+="$repo "
+            local tasks=() mods_here=() log name="${repo##*/}"
+            for other in "${now[@]}"; do
+                [ "${other%%$'\t'*}" = "$repo" ] || continue
+                mod="${other#*$'\t'}"
+                mods_here+=( "$mod" )
+                if [ "$mod" = "." ]; then tasks+=( publishMods ); else tasks+=( ":$mod:publishMods" ); fi
+            done
+            dir="$(mod_dir "$repo")"
+            log="$logs/$round-$name"
+            echo "==> $name: ${mods_here[*]}"
+            (cd "$dir" && ./gradlew clean "${tasks[@]}" -PdryRun=true) >"$log-dry.log" 2>&1 \
+                || die "$name dry run failed, see $log-dry.log. Nothing in this batch from $name was uploaded"
+            [ "$dry_only" = false ] || continue
+            touch "$log-marker"
+            (cd "$dir" && ./gradlew "${tasks[@]}") >"$log.log" 2>&1 \
+                || die "$name upload failed, see $log.log. Check the sites before running again"
+            # publishMods leaves one result file per site and loader it uploaded to.
+            for mod in "${mods_here[@]}"; do
+                local file got want=0
+                file="$(mod_properties "$repo" "$mod")"
+                [ -z "$(prop "$file" modrinth_id)" ] || want=$((want + 2))
+                [ -z "$(prop "$file" curseforge_id)" ] || want=$((want + 2))
+                got="$(find "$(publish_results "$repo" "$mod")" -maxdepth 1 -name 'publish*.json' -newer "$log-marker" | wc -l)"
+                [ "$got" -eq "$want" ] || die "$(prop "$file" mod_id) uploaded $got of $want files, see $log.log"
+                echo "    $(prop "$file" mod_id) $(prop "$file" version): $got files uploaded"
+            done
+        done
+    done
+    echo "--- $(date +%H:%M) all done"
+}
+
 # Replaces every placeholder in a scaffolded tree: file contents first (text files only - the
 # wrapper jar and the logo must not be touched), then the path segments.
 cmd_new() {
@@ -442,6 +633,7 @@ case "${1:-help}" in
     pr) shift; cmd_pr "$@" ;;
     release) shift; cmd_release "$@" ;;
     dispatch) shift; cmd_dispatch "$@" ;;
+    publish) shift; cmd_publish "$@" ;;
     new) shift; cmd_new "$@" ;;
     mixins) shift; cmd_mixins "$@" ;;
     help|-h|--help) usage ;;

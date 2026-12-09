@@ -115,6 +115,7 @@ fleet/fleet release all                dry run release everywhere (--real to upl
 fleet/fleet release assortedgraves     release one mod from a group on its own
 fleet/fleet release all --batch 8      release 8 mods an hour, waiting here between batches
 fleet/fleet release all --batch 8 --remote   the same, with GitHub doing the waiting
+fleet/fleet publish AssortedTech AssortedTools   upload from this computer, 5-7 mods every 60-75 minutes
 fleet/fleet new "Assorted Foo" foo "…" make a new mod
 ```
 
@@ -129,6 +130,13 @@ on. With `--remote` it hands the list to the Release train workflow here, which 
 run and then queues the next run. Cancel the newest Release train run to stop it. The train needs a
 `RELEASE_DISPATCH_TOKEN` secret in this repo. That's a fine-grained token on the AssortedMods
 organization with Actions read and write on every repo.
+
+`fleet publish` does the same from this computer with `publishMods`, so it needs `MODRINTH_TOKEN` and
+`CURSEFORGE_TOKEN` set. It waits an hour before the first batch (`--start`), then sends a random 5 to 7
+mods every 60 to 75 minutes, printing every five minutes while it waits. Each repo's bundle goes out in
+its first batch, every batch gets a clean dry run first, and it stops at the first failure. Mods that
+are already on Modrinth at their version are skipped, so running the same command again picks up where
+it stopped. `--dry-run` checks every batch right away without uploading.
 
 ## Layout of a mod
 
